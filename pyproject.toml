@@ -1,0 +1,44 @@
+[project]
+name = "rl-square"
+version = "0.0.2"
+description = "RL2: Ray Less Reinforcement Learning"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "Chenmien Tan", email = "chenmientan@outlook.com" },
+    { name = "Simon Yu" },
+    { name = "Lanbo Lin" },
+    { name = "Ze Zhang" },
+    { name = "Yuanwu Xu" },
+    { name = "Chenhao Jiang" },
+    { name = "Tianyuan Yang" },
+    { name = "Sicong Xie" },
+    { name = "Guannan Zhang" },
+]
+dependencies = [
+    "accelerate",
+    "hydra-core",
+    "ninja",
+    "ring-flash-attn==0.1.8",
+    "torch",
+    "tqdm",
+    "transformers",
+    "wandb",
+    "flash-attn",
+    "torchdata",
+]
+
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["RL2*"]
+
+[tool.uv.extra-build-dependencies]
+flash-attn = ["torch"]
+
+[[tool.uv.index]]
+name = "tsinghua"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true

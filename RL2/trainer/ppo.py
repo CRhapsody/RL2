@@ -36,6 +36,15 @@ class PPOTrainer(Trainer):
                     self.config.trainer.total_steps
                 )
 
+        # Debug: check GPU memory before rollout init
+        import torch
+        if dist.get_rank() == 0:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            for i in range(torch.cuda.device_count()):
+                free, total = torch.cuda.mem_get_info(i)
+                print(f"[DEBUG] Before rollout init - GPU {i}: free={free/1e9:.2f} GB, used={(total-free)/1e9:.2f} GB", flush=True)
+
         self.rollout = initialize_rollout(self.config.rollout)
 
     @shutdown_processes_when_exit

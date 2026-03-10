@@ -47,6 +47,99 @@ except ImportError:
 
 PROCESSES = []
 
+
+def _launch_server_process_spawn(server_args: ServerArgs) -> multiprocessing.Process:
+    """Launch SGLang server using subprocess instead of fork/spawn to avoid inheriting CUDA context."""
+    import time
+    import requests
+    import subprocess
+    import sys
+    import json
+    import tempfile
+    import pickle
+    import base64
+
+    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    print(f"[SGLang spawn parent] Launching server with CUDA_VISIBLE_DEVICES={cuda_visible_devices}, port={server_args.port}", flush=True)
+
+    # Serialize server_args to a temp file
+    tmpfile = tempfile.NamedTemporaryFile(mode='wb', suffix='.pkl', delete=False)
+    pickle.dump(server_args, tmpfile)
+    tmpfile.close()
+
+    # Launch a completely fresh Python process with correct CUDA_VISIBLE_DEVICES
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
+    # Remove any torch-related env vars that might cause issues
+    for key in list(env.keys()):
+        if key.startswith("TORCHELASTIC") or key.startswith("MASTER_") or key.startswith("RANK") or key.startswith("LOCAL_RANK") or key.startswith("WORLD_SIZE") or key.startswith("GROUP_RANK"):
+            del env[key]
+
+    script = f"""
+import os
+import sys
+import pickle
+
+# Load server args
+with open("{tmpfile.name}", "rb") as f:
+    server_args = pickle.load(f)
+os.unlink("{tmpfile.name}")
+
+print(f"[SGLang subprocess] PID={{os.getpid()}}, CUDA_VISIBLE_DEVICES={{os.environ.get('CUDA_VISIBLE_DEVICES')}}", flush=True)
+
+from sglang.srt.entrypoints.http_server import launch_server
+launch_server(server_args)
+"""
+
+    p = subprocess.Popen(
+        [sys.executable, "-c", script],
+        env=env,
+        stdout=None,  # inherit parent's stdout
+        stderr=None,  # inherit parent's stderr
+    )
+
+    # Wrap subprocess.Popen in a process-like object for compatibility
+    class SubprocessWrapper:
+        def __init__(self, proc):
+            self._proc = proc
+            self.pid = proc.pid
+        def is_alive(self):
+            return self._proc.poll() is None
+        def terminate(self):
+            self._proc.terminate()
+        def kill(self):
+            self._proc.kill()
+        def join(self, timeout=None):
+            self._proc.wait(timeout=timeout)
+
+    proc_wrapper = SubprocessWrapper(p)
+
+    base_url = server_args.url()
+    timeout = 300.0
+    start_time = time.perf_counter()
+
+    with requests.Session() as session:
+        while time.perf_counter() - start_time < timeout:
+            try:
+                headers = {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Authorization": f"Bearer {server_args.api_key}",
+                }
+                response = session.get(f"{base_url}/health_generate", headers=headers)
+                if response.status_code == 200:
+                    return proc_wrapper
+            except requests.RequestException:
+                pass
+
+            if not proc_wrapper.is_alive():
+                raise Exception("Server process terminated unexpectedly.")
+
+            time.sleep(2)
+
+    proc_wrapper.terminate()
+    raise TimeoutError("Server failed to start within the timeout period.")
+
+
 def shutdown_processes_when_exit(func):
 
     @functools.wraps(func)
@@ -83,8 +176,6 @@ class Rollout:
 
             self._prepare_environment()
             self.sample_buffer: List[SampleGroup] = []
-
-            self._launch_router_process()
 
         dist.barrier(group=get_gloo_group())
         
@@ -134,27 +225,39 @@ class Rollout:
             log_level="error",
             **server_args
         )
-        server_process = launch_server_process(server_args)
+        rank = dist.get_rank()
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "N/A")
+        print(f"[DEBUG _launch_server_process] rank={rank}, CUDA_VISIBLE_DEVICES={cvd}, server port={server_args.port}", flush=True)
+        # Use subprocess to avoid inheriting parent's CUDA context,
+        # which would cause GPU memory to appear occupied to the SGLang scheduler.
+        server_process = _launch_server_process_spawn(server_args)
         PROCESSES.append(server_process)
         
         self.worker_url = server_args.url()
 
-        router_url = broadcast_object(
-            self.router_url if dist.get_rank() == 0 else None,
-            process_group=self.device_mesh["dp"].get_group(),
-            group_src=0
-        )
-        sync_request(router_url, f"add_worker?url={self.worker_url}")
+        # Gather all worker URLs across dp ranks
         self.worker_urls = gather_and_concat_list(
             [self.worker_url],
             self.device_mesh["dp"].get_group()
         )
 
-    def _launch_router_process(self):
+        # Launch router on rank 0 with all worker URLs
+        if dist.get_rank() == 0:
+            self._launch_router_process(self.worker_urls)
+
+        # Broadcast router URL to all ranks
+        self.router_url = broadcast_object(
+            self.router_url if dist.get_rank() == 0 else None,
+            process_group=self.device_mesh["dp"].get_group(),
+            group_src=0
+        )
+
+    def _launch_router_process(self, worker_urls: List[str]):
 
         router_args = RouterArgs(
             host=get_host(),
             port=get_available_port(),
+            worker_urls=worker_urls,
             log_level="error"
         )
         self.router_url = f"http://{router_args.host}:{router_args.port}"

@@ -1,3 +1,4 @@
+accelerate
 hydra-core
 ninja
 ring-flash-attn==0.1.8
